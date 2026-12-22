@@ -1102,7 +1102,7 @@ PAGE = r"""<!doctype html>
 <body>
 <div class="wrap">
 
-  <div id="console-note" class="console-note" role="note">
+  <div id="console-note" class="console-note" role="note"__HIDE_NOTE__>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3"/><path d="M13 15h5"/></svg>
     <p><b>نافذة فهرسة السوداء هي محرك البرنامج:</b> اتركها مفتوحة أثناء الاستخدام، ولا تغلقها أثناء جلب القوائم، وأغلقها عند الانتهاء لإيقاف البرنامج.</p>
     <button id="console-note-close" type="button">فهمت، أخفِها</button>
@@ -1309,7 +1309,7 @@ PAGE = r"""<!doctype html>
 
   </main>
 
-  <p class="footer-note"><b>فهرسة</b> · Link Indexing — يعمل مع الروابط العامة فقط · لا يحتاج إلى تسجيل دخول · لا ينشر البرنامج أي شيء في تيليجرام بنفسه، بل تنسخ أنت النتيجة وتلصقها بنفسك · <b>اترك نافذة فهرسة السوداء مفتوحة أثناء الاستخدام</b> (هي التي تشغّل البرنامج)، وأغلقها عند الانتهاء. <button id="show-note" class="link-btn" type="button">شرح النافذة السوداء</button></p>
+  <p class="footer-note"><b>فهرسة</b> · Link Indexing — يعمل مع الروابط العامة فقط · لا يحتاج إلى تسجيل دخول · لا ينشر البرنامج أي شيء في تيليجرام بنفسه، بل تنسخ أنت النتيجة وتلصقها بنفسك · <b>اترك نافذة فهرسة السوداء مفتوحة أثناء الاستخدام</b> (هي التي تشغّل البرنامج)، وأغلقها عند الانتهاء. <button id="show-note" class="link-btn" type="button"__HIDE_NOTE__>شرح النافذة السوداء</button></p>
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite">
@@ -2255,6 +2255,13 @@ document.addEventListener('keydown', e => {
 </html>
 """
 
+# نسخة ماك المبنية كتطبيق (windowed) لا تعرض نافذة سوداء، فلا داعي لشريط شرحها
+_NO_CONSOLE = sys.platform == "darwin" and bool(getattr(sys, "frozen", False))
+
+
+def page_html():
+    return PAGE.replace("__HIDE_NOTE__", " hidden" if _NO_CONSOLE else "")
+
 
 # ------------------------- سيرفر محلي -------------------------
 
@@ -2275,7 +2282,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
-            body = PAGE.encode("utf-8")
+            body = page_html().encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -2394,6 +2401,19 @@ def _flush_stdout():
         pass
 
 
+def _ensure_stdio():
+    """تطبيق ماك (windowed) قد يعمل بدون طرفية فتكون مخرجات النظام فارغة؛ نتجنب الانهيار."""
+    try:
+        if sys.stdout is None:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        if sys.stderr is None:
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        if sys.stdin is None:
+            sys.stdin = open(os.devnull, "r", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _print_welcome(url, existing=False):
     """رسالة واضحة في النافذة السوداء تشرح ما هي ولماذا تبقى مفتوحة.
 
@@ -2433,6 +2453,7 @@ def _print_welcome(url, existing=False):
 
 
 def main():
+    _ensure_stdio()
     # الطرفية الافتراضية على ويندوز ممكن تبقى cp1252 وبتوقع عند طباعة العربي
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

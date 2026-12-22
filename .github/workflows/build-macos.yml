@@ -1,0 +1,111 @@
+name: Build macOS app
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            label: AppleSilicon
+          - runner: macos-15-intel
+            label: Intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt pyinstaller
+
+      - name: Build app icon (.icns)
+        run: |
+          set -e
+          mkdir -p build/icon.iconset
+          SRC=assets/logo.png
+          sips -z 16 16     "$SRC" --out build/icon.iconset/icon_16x16.png >/dev/null
+          sips -z 32 32     "$SRC" --out build/icon.iconset/icon_16x16@2x.png >/dev/null
+          sips -z 32 32     "$SRC" --out build/icon.iconset/icon_32x32.png >/dev/null
+          sips -z 64 64     "$SRC" --out build/icon.iconset/icon_32x32@2x.png >/dev/null
+          sips -z 128 128   "$SRC" --out build/icon.iconset/icon_128x128.png >/dev/null
+          sips -z 256 256   "$SRC" --out build/icon.iconset/icon_128x128@2x.png >/dev/null
+          sips -z 256 256   "$SRC" --out build/icon.iconset/icon_256x256.png >/dev/null
+          sips -z 512 512   "$SRC" --out build/icon.iconset/icon_256x256@2x.png >/dev/null
+          sips -z 512 512   "$SRC" --out build/icon.iconset/icon_512x512.png >/dev/null
+          cp build/icon.iconset/icon_512x512.png build/icon.iconset/icon_512x512@2x.png
+          iconutil -c icns build/icon.iconset -o build/icon.icns
+          ls -l build/icon.icns
+
+      - name: Build Fahrasa.app with PyInstaller
+        run: |
+          set -e
+          python3 -m PyInstaller --noconfirm --clean --onefile --windowed \
+            --name "Fahrasa" \
+            --icon "build/icon.icns" \
+            --osx-bundle-identifier "com.mahmoudamier.fahrasa" \
+            --distpath dist --workpath build/work --specpath build \
+            link_indexing.py
+          ls -la dist
+          ls -la dist/Fahrasa.app/Contents/MacOS
+
+      - name: Smoke test the built app on macOS
+        run: |
+          set -e
+          BIN="dist/Fahrasa.app/Contents/MacOS/Fahrasa"
+          file "$BIN"
+          lipo -info "$BIN" || true
+          NO_BROWSER=1 "$BIN" &
+          PID=$!
+          ok=0
+          for i in $(seq 1 40); do
+            sleep 0.5
+            if curl -fsS http://127.0.0.1:8765/api/ping >/dev/null 2>&1; then ok=1; break; fi
+          done
+          if [ "$ok" != "1" ]; then
+            echo "ERROR: Fahrasa server did not start on macOS"
+            kill "$PID" 2>/dev/null || true
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:8765/ -o page.html
+          grep -q 'fahrasa-console-note-v2' page.html
+          grep -q 'id="num-custom-box"' page.html
+          grep -q 'KEYCAP' page.html
+          grep -q 'معاينة في تيليجرام' page.html
+          # نسخة ماك تعمل بدون نافذة سوداء: شريط الشرح يجب أن يكون مخفيًا
+          grep -q 'id="console-note" class="console-note" role="note" hidden' page.html
+          ! grep -q '__HIDE_NOTE__' page.html
+          kill "$PID" 2>/dev/null || true
+          wait "$PID" 2>/dev/null || true
+          echo "Smoke test passed on macOS ($(uname -m))"
+
+      - name: Package app as zip
+        run: |
+          set -e
+          ZIP="Fahrasa-macOS-${{ matrix.label }}.zip"
+          ditto -c -k --keepParent dist/Fahrasa.app "$ZIP"
+          ls -lh "$ZIP"
+          shasum -a 256 "$ZIP"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fahrasa-macOS-${{ matrix.label }}
+          path: Fahrasa-macOS-${{ matrix.label }}.zip
+          if-no-files-found: error

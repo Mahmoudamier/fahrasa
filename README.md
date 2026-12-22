@@ -6,9 +6,11 @@
 
 **حوِّل قائمة تشغيل يوتيوب أو منشورات تيليجرام — متتالية أو مختارة — إلى قائمة مرقّمة، رابط كل درس فيها داخل عنوانه.**
 
-### ⬇️ [تحميل البرنامج — فهرسة.exe](https://github.com/Mahmoudamier/fahrasa/releases/latest/download/Fahrasa.exe)
+### ⬇️ [تحميل البرنامج — فهرسة.exe (ويندوز)](https://github.com/Mahmoudamier/fahrasa/releases/latest/download/Fahrasa.exe)
 
 *سيبدأ التحميل فورًا بمجرد الضغط (اسم الملف عند التحميل: `Fahrasa.exe`).*
+
+### 🍎 نسخة ماك: [Apple Silicon (M1/M2/M3/M4)](https://github.com/Mahmoudamier/fahrasa/releases/latest/download/Fahrasa-macOS-AppleSilicon.zip) · [Intel](https://github.com/Mahmoudamier/fahrasa/releases/latest/download/Fahrasa-macOS-Intel.zip)
 
 </div>
 
@@ -22,9 +24,35 @@
 2. اختر المصدر: **يوتيوب** (رابط قائمة تشغيل)، أو **تيليجرام** (رابط أول وآخر منشور)، أو **روابط مختارة** (الصق أي روابط تريدها، رابطًا في كل سطر)، ثم اضغط **«إنشاء القائمة»**.
 3. اضغط **«نسخ للصق في تيليجرام»**، ثم الصق القائمة في تيليجرام. وقبل النسخ يمكنك تعديل أي عنوان بالضغط عليه، إعادة ترتيب العناصر بالسحب، حذف ما لا تريده، أو تنزيل القائمة كملف TXT / CSV / MD.
 
-> **لا تحتاج أي تثبيت**: الملف يعمل على أي جهاز Windows 10/11 (64-bit) مباشرة، دون Python أو مكتبات.
+> **لا تحتاج أي تثبيت**: الملف يعمل على أي جهاز Windows 10/11 (64-bit) مباشرة، دون Python أو مكتبات. (ولأجهزة ماك انظر [قسم نسخة ماك](#نسخة-ماك-macos) بالأسفل.)
 > إذا ظهر تحذير SmartScreen لأن الملف غير موقّع: اضغط **More info → Run anyway**.
 > اترك النافذة السوداء مفتوحة أثناء الاستخدام — فهي **محرك البرنامج** الذي يشغّل صفحة فهرسة على جهازك (المتصفح هو الواجهة فقط)، ولا تغلقها أثناء جلب القوائم. عند الانتهاء أغلقها لإيقاف البرنامج.
+
+## نسخة ماك (macOS)
+
+نسخة جاهزة لكل أجهزة الماك بوك — **بدون Python ولا أي تثبيت**:
+
+| جهازك | الملف |
+|---|---|
+| MacBook بمعالج Apple Silicon (M1 / M2 / M3 / M4) | [Fahrasa-macOS-AppleSilicon.zip](https://github.com/Mahmoudamier/fahrasa/releases/latest/download/Fahrasa-macOS-AppleSilicon.zip) |
+| MacBook قديم بمعالج Intel | [Fahrasa-macOS-Intel.zip](https://github.com/Mahmoudamier/fahrasa/releases/latest/download/Fahrasa-macOS-Intel.zip) |
+
+> لمعرفة نوع جهازك: قائمة  → **About This Mac** → شوف **Chip** (Apple M1/M2/…) أو **Processor** (Intel).
+
+**خطوات التشغيل:**
+1. نزّل الملف المناسب لجهازك، ثم اضغط عليه مرتين لفك الضغط عنه.
+2. اسحب **Fahrasa.app** إلى مجلد **Applications (التطبيقات)**.
+3. افتح التطبيق. المتصفح سيفتح تلقائيًا على صفحة فهرسة، والتطبيق يظهر في الـ **Dock**.
+4. لإيقاف البرنامج: كليك يمين على أيقونته في الـ Dock ثم **Quit** (أو Cmd+Q).
+
+> **أول تشغيل فقط — تحذير Apple:** التطبيق غير موقّع بحساب Apple Developer، فقد يظهر تحذير «cannot be opened because the developer cannot be verified».
+> - على macOS الحديث: **System Settings → Privacy & Security** → انزل لأسفل → اضغط **Open Anyway** ثم أدخل كلمة المرور.
+> - على الإصدارات الأقدم: كليك يمين على التطبيق → **Open**.
+> - أو من Terminal: `xattr -dr com.apple.quarantine /Applications/Fahrasa.app` ثم افتحه عادي.
+>
+> **ملاحظة:** نسخة ماك تعمل مباشرة بدون نافذة سوداء — التطبيق نفسه هو محرك البرنامج والمتصفح هو الواجهة — ولذلك لا يظهر فيها شريط «نافذة فهرسة السوداء» الخاص بنسخة ويندوز. لإيقاف البرنامج استخدم **Quit** من الـ Dock.
+>
+> نسخ ماك تُبنى تلقائيًا على GitHub Actions عبر أجهزة ماك حقيقية (arm64 و Intel) مع اختبار تشغيل فعلي في كل بناء — راجع `.github/workflows/build-macos.yml`.
 
 ## ما هي فهرسة؟
 
@@ -67,16 +95,21 @@
 ## بنية المشروع
 
 ```
-فهرسة.exe           النسخة الجاهزة للاستخدام والمشاركة — انقر عليها نقرًا مزدوجًا
+فهرسة.exe           النسخة الجاهزة لويندوز — انقر عليها نقرًا مزدوجًا
 link_indexing.py    المصدر (السيرفر + الواجهة + الشعار مدمجان)
 requirements.txt    متطلبات التشغيل من المصدر (yt-dlp)
 README.md
+.github/
+  workflows/
+    build-macos.yml بناء نسخ ماك (Apple Silicon + Intel) تلقائيًا عبر GitHub Actions
 .gitignore
 assets/
   icon.ico          أيقونة البرنامج (تُدمج في النسخة التنفيذية)
   logo.png          الشعار
   screenshot.jpg    لقطة للتوثيق
 ```
+
+نسخ ماك (`Fahrasa-macOS-AppleSilicon.zip` و`Fahrasa-macOS-Intel.zip`) تُبنى تلقائيًا في GitHub Actions من نفس المصدر، وتُنشر في صفحة Releases مع كل إصدار جديد.
 
 ## التشغيل من المصدر
 
