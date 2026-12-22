@@ -65,6 +65,17 @@ jobs:
           ls -la dist
           ls -la dist/Fahrasa.app/Contents/MacOS
 
+      - name: Set app version, Arabic display name and re-sign (ad-hoc)
+        run: |
+          set -e
+          PLIST="dist/Fahrasa.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.2.1" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1.2.1" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName فهرسة" "$PLIST" || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string فهرسة" "$PLIST"
+          codesign --force --deep --sign - dist/Fahrasa.app
+          codesign --verify --deep --strict dist/Fahrasa.app
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" -c "Print :CFBundleShortVersionString" "$PLIST"
+
       - name: Smoke test the built app on macOS
         run: |
           set -e
