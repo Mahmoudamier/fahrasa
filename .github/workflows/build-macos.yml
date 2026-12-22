@@ -56,9 +56,9 @@ jobs:
       - name: Build Fahrasa.app with PyInstaller
         run: |
           set -e
-          python3 -m PyInstaller --noconfirm --clean --onefile --windowed \
+          python3 -m PyInstaller --noconfirm --clean --windowed \
             --name "Fahrasa" \
-            --icon "build/icon.icns" \
+            --icon "$PWD/build/icon.icns" \
             --osx-bundle-identifier "com.mahmoudamier.fahrasa" \
             --distpath dist --workpath build/work --specpath build \
             link_indexing.py
