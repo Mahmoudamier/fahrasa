@@ -379,6 +379,182 @@ def fetch_youtube(playlist_url, lang="ar", playlistend=None):
     return entries, skipped
 
 
+# ------------------------- الروابط المختارة (متفرقة) -------------------------
+
+MAX_CUSTOM_LINKS = 300
+
+_TG_LINK_RE = re.compile(
+    r"^(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?([A-Za-z][A-Za-z0-9_]*)/(\d+)(?:[/?#].*)?$",
+    re.I,
+)
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def _youtube_video_id(url):
+    """يرجع معرّف فيديو يوتيوب من روابط watch / youtu.be / shorts / embed / live."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if host == "youtu.be":
+        vid = path.strip("/").split("/")[0]
+        return vid if _YT_ID_RE.match(vid) else ""
+    qs = parse_qs(parsed.query)
+    vid = (qs.get("v") or [""])[0]
+    if vid and _YT_ID_RE.match(vid):
+        return vid
+    m = re.match(r"^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})(?:[/?#]|$)", path)
+    return m.group(1) if m else ""
+
+
+def _classify_link(raw):
+    """يحوّل سطرًا واحدًا إلى عنصر: ('tg', channel, post, link) أو ('yt', video_id, url, link)."""
+    s = (raw or "").strip().strip("<>").strip()
+    if not s:
+        raise ValueError("سطر فارغ")
+    m = _TG_LINK_RE.match(s)
+    if m:
+        channel, post = m.group(1), int(m.group(2))
+        return ("tg", channel, post, f"https://t.me/{channel}/{post}")
+
+    candidate = s if re.match(r"https?://", s, re.I) else "https://" + s
+    try:
+        parsed = urlparse(candidate)
+    except Exception:
+        raise ValueError("ليس رابطًا صحيحًا")
+    host = (parsed.hostname or "").lower()
+    if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
+        qs = parse_qs(parsed.query)
+        if (qs.get("list") or [""])[0] and not (qs.get("v") or [""])[0]:
+            raise ValueError("روابط قوائم التشغيل غير مدعومة هنا؛ استخدم وضع «يوتيوب».")
+        vid = _youtube_video_id(candidate)
+        if not vid:
+            raise ValueError("رابط يوتيوب غير مكتمل")
+        return ("yt", vid, candidate, f"https://www.youtube.com/watch?v={vid}")
+
+    raise ValueError("ليس رابط منشور تيليجرام عام أو فيديو يوتيوب")
+
+
+def parse_custom_links(text):
+    """نص فيه رابط في كل سطر -> قائمة عناصر بالترتيب مع إزالة التكرار."""
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", text or "") if ln.strip()]
+    if not lines:
+        raise ValueError("يرجى لصق رابط واحد على الأقل (رابط في كل سطر).")
+
+    items, seen, errors = [], set(), []
+    for i, line in enumerate(lines, start=1):
+        try:
+            item = _classify_link(line)
+        except ValueError as e:
+            errors.append(f"السطر {i}: {e}")
+            continue
+        key = ("tg", item[1].lower(), item[2]) if item[0] == "tg" else ("yt", item[1])
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(item)
+
+    if errors:
+        shown = "\n".join("• " + e for e in errors[:6])
+        more = f"\n• و{len(errors) - 6} أسطر أخرى غير صالحة" if len(errors) > 6 else ""
+        raise ValueError(
+            "تعذّر قبول بعض الروابط. ضع رابطًا واحدًا في كل سطر (منشور تيليجرام عام أو فيديو يوتيوب):\n"
+            + shown + more
+        )
+    if len(items) > MAX_CUSTOM_LINKS:
+        raise ValueError(
+            f"عدد الروابط كبير جدًا. الحد الأقصى {MAX_CUSTOM_LINKS} رابطًا في المرة الواحدة."
+        )
+    return items
+
+
+def _youtube_video_title(url):
+    """عنوان فيديو يوتيوب واحد -> (الحالة, العنوان)."""
+    try:
+        import yt_dlp
+    except ImportError:
+        raise RuntimeError(
+            "وضع يوتيوب يتطلب مكتبة yt-dlp غير المثبتة على هذا الجهاز. "
+            "يمكن تثبيتها بالأمر: pip install yt-dlp"
+        )
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": True,
+        "noplaylist": True,
+        "socket_timeout": 15,
+        "retries": 1,
+        "extractor_retries": 1,
+        "fragment_retries": 0,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception:
+        return "error", ""
+    if not info or info.get("_type") == "playlist":
+        return "empty", ""
+    title = (info.get("title") or "").strip()
+    return ("ok", title) if title else ("empty", "")
+
+
+def fetch_links(text):
+    """روابط مختارة (منشورات تيليجرام متفرقة / فيديوهات يوتيوب) -> (عناوين, عدد اللي اتخطّوا)."""
+    items = parse_custom_links(text)
+    total = len(items)
+    _set_progress(active=True, done=0, total=total, stage="links")
+    results = {}
+    done = errors = blocked = 0
+    pool = ThreadPoolExecutor(max_workers=min(TELEGRAM_WORKERS, total))
+    try:
+        submitted = []
+        for idx, item in enumerate(items):
+            if item[0] == "tg":
+                fut = pool.submit(_telegram_post_title, item[1], item[2])
+                limit = 40.0
+            else:
+                fut = pool.submit(_youtube_video_title, item[2])
+                limit = 25.0
+            submitted.append((idx, fut, time.time() + limit))
+        for idx, fut, deadline in submitted:
+            try:
+                state, title = fut.result(timeout=max(0.05, deadline - time.time()))
+            except TimeoutError:
+                state, title = "error", ""  # رابط بطيء/معلّق: نتخطاه بدل تعليق القائمة
+            except Exception:
+                state, title = "error", ""
+            if state == "error":
+                errors += 1
+            elif state == "blocked":
+                blocked += 1
+            results[idx] = title if state == "ok" else ""
+            done += 1
+            _set_progress(done=done)
+    finally:
+        # لا ننتظر الخيوط المعلّقة حتى لا يتأخر رد الواجهة
+        pool.shutdown(wait=False, cancel_futures=True)
+        _set_progress(active=False)
+
+    if errors == total:
+        raise RuntimeError(
+            "تعذّر جلب عناوين الروابط. تأكد من صحة الروابط واتصال الإنترنت، ثم أعد المحاولة."
+        )
+    if blocked and blocked >= total - errors:
+        raise RuntimeError(
+            "إحدى قنوات تيليجرام لا تتيح معاينة منشوراتها للزوار، لذلك لا يمكن جلب عناوين منشوراتها. "
+            "جرّب روابط من قناة عامة تظهر منشوراتها عند فتحها على t.me."
+        )
+
+    entries, skipped = [], 0
+    for idx, item in enumerate(items):
+        title = (results.get(idx) or "").strip()
+        if not title:
+            skipped += 1
+            continue
+        entries.append((title, item[3]))
+    return entries, skipped
+
+
 # ------------------------- صفحة البرنامج (واجهة) -------------------------
 
 PAGE = r"""<!doctype html>
@@ -387,7 +563,7 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>فهرسة — Link Indexing</title>
-<meta name="description" content="فهرسة — حوّل قائمة تشغيل يوتيوب أو سلسلة منشورات تيليجرام إلى قائمة مرقّمة، رابط كل درس فيها داخل عنوانه.">
+<meta name="description" content="فهرسة — حوّل قائمة تشغيل يوتيوب أو منشورات تيليجرام، متتالية أو مختارة، إلى قائمة مرقّمة، رابط كل درس فيها داخل عنوانه.">
 <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAaI0lEQVR42sWbebRlVX3nP799zrnDu2+uqlfzIAUULYMQjYAgImBsBxxwTmIiarBXp7Vj/ojtlHYl0Wh3TK8Q2rVaQzQdNcasRGkTxdiKgIgWCFgSKGqgeDW+qjfed98dzjl771//cc6d3gAFndX91rrrnnfOuefs3/c3D1tKQ+fzzH/ScyjaPifta9J7jyCy7Dede5afX+tPe76077z2ndPOPdr9geQ39T9rjb/wLInXnPg+0rP/1yK8H5jub54OiDbhkn9pfp92LuVL6NLYfqxm9yqqiLRvkM7vnxsAoj2c7yFkGXG9QPQcywrp6F3xavRL32ulQ7ysAKMLhPbRKW15yEDogU2fLQDLic95KL0c7lUDWR2QfHGyGghrCpvQEWwVEO2AkdHbD0RHK3KQRDvKQFdnVgchfPbEdzm9XBqkA0Tv9V6A+gGQVTW159WqHaK0Q3Am3l0CJbvaK+mS/VY7krE2COFzIb7D4c71HlFfBZhV7cOaZrZr4LSjv4rkktA2d5KrjLbVJRecXpU4GxDC1a1Qr86fDfFtIqWP211V6JWSZ/IEXYsunSW1CZeOVGj+3S/uvarfC0LbDGi/ji0DQPsNGX3ErUp8z/+rAtEnEcvsx9MAIG0zL207oLn31V4p7z/WpwOhzzDm8pJZ3HClEC6z9h2BWIt4s6YUrDy/mptkFZ+vHXGWXgnIgehyXzMVUN9D23IQev1Jzw35d7hS9Je7qh4pWEakiOkSKwKYtaWh154sJ76Ppb0q0CV+5bHvMfwGXQWE7nePnnSOsythv28WWknQH7jkFlhyS9M5RgC7qjHLOJStRnLpcc6DcxAYjMmAMaYHBfWoJycs43Kbg6raI0Htcx6h37323iGrmLVCubDMHsiqXqDnZe0zpkencw71up8e/6Edk6ydOME1GwTlEiNjI9SWGqStGJzFkQI+X2TPOzBIoYCILCO+N/gyub/SFQyQZwzp+7yA9Ie5RnL7kIuLCKjpLERWGErFiGBynfNeUZ/dG4WGpNHgmuuu4L//2cdYv26ExcUa1eois3OLzMzMc2Z6jjPTc0xPzzM9Pcfs3ALz81Ue338ERDFhgHd+BVO6vPc9EeHKwFeQbtzcqwG5kZDS0B7tDVxatrQKal2hz7DJCDYK1jo0VXACoUDRIAVBnUIzJSoZHvvZ33HuebtJkxZRZEACIFiFQx5NExbrMd/7/o/5tV//IM4rGNNj0OiKvrR9vAfvl6lANz5oG81woJyD0TWqYb97Wh6amw6mbS57BZ94nFVcEGCGBzh/0wC/tKXMC0eV5wcNNvqEpnV862DKHXaC9RPjxM0aXsFazaPYtp5nxHjNzlunTJ1Z5M1vehXOWd7+tvcTFgcAg6KYIECdxyYxaAq4fLURYaFAEBjUeXozQhHpxnd9/lOWu8HMrWXLM4gEBEbwXvGJxVugVGDT9kGu3F7k+o3CVQN19jSmKc/NwKF5qDawsWIRnt8KuOqiUUypDC7t8QjdpEXa2avPRNnGKalVFubneNtbb+T06Rn+4wc+RmFgHOc8tlElQhjfupHhbVsoVAbRuEnt5Cnmjp6gmbQIzRBBIUSd64TOq8cfStgXl0vGdRFDaASbeGzDQ7nA7t1jvGJ3iddutFzuZlk/fQAOnYG5JrYFLTItUIRUhdgHHJu1DEcRpUKBdCnGBEFPKquduK9j8RXSxAKeYrHAYnWBD7z/Zk5NzfDpT32WcnmELa95NZte/UaC3RchQ+txJiQUz85WleDkQebuupMn/v4fWJibpVgaBuc6uVOve2zbgnA5KCLZKVv3VNZXeMPFFd6xA65xZxiaOgYPnEEXHE0PPoBADFLKdMM4JXXgXaYqMaCbNoEYvHN9xsl5378oFPWCR6nWYk6dWWR4sMTc/Dx//Mnf5djsEncOXoS57o0cST12MYVqjJgYxGDCCqWJK1h3y5W8+E3v4titf8SBb/8jhdIYeIeIySOJVbPBbugqKngH73rFJj6yc4nzTu6Dn51Aq45YQQOQQohRxTiPOsWr4n1GtPNgPSReaAHlTRsy8+Y9A6UioMSpY2R4ILM9VnHek6aWOHWEYUhUCLjvwaewuTfZPFLkypt+g6/ck9I6dJLyUJGgECKByYgXjzhPvJBwfA5Ol7fyvD+4ndK2P+TRz3+OQmkEnOtEMCsA6A3+fAoffuUYnxr6F/jBIeIUJAKJDEbJrHvLZrFYGKAieO9xXsliHcV6wSk0geGNW7BeGa6U+fB/+w4P7T/BHZ+7mdv++l6asWfbxBDrxgYYHx5gdKhMqRCydcMw60cHmV1oslBrsX2izN4HZ+FUHRnfRZrm1SLnMYGiYZBFDwYKRtBWgycONdnxno+ze3aeJ//+K5kksFINVgRCv3TeMH9QOEB67yF8JcAA6j3e58JjwY6tx8cxMlXDWdAItAheAlLvSS20nJIChYkJvHMk1rF753owgrWeg0dn+Mm+Y8SthKVWivWZOyuEhsHKAFGgfPDXr+Hay/cwXBYWf3QG4hQfW4gyBpjAZGmyCk6EhoemdUSBMFpUjj61xPb3fpzRB3/K4rFjSKnYriysXQ9407olwiOTtAqCST3e5XrjBW8Mbt7Cx3+f4qtvIrnnB+je+7E/vQ934HHcTIqrgFUhsZ5WDgDOUavH/NY7rgaUubkl/uxjbwG1JK2UxaWY+WqD6fklZqpNTs8ucWJqgS0bRzJ/rsKpMzVwHk0dpBYxgnNKrSU4dZQi4YKxgFedH7GUpPzVYSibBtODGxh/87tZ+uxH8qKJrIgE+2zA1rSGxineZ/EFqngvqFc0ELyH9OGHqbz3/YRvfyf+7e/ENuvYQ4eI995P9SMfwi7WaDlPagIKo+OkqUMV3vGBL3Dt5efzhhsu4W/u+Ckb1g2xbnSA8aEBNowNsmvbOFEUQWAAw/xMlVozYaBQ4NTUPIEMk8aOpk8hhOKA4bL1hlc+r8hb9wxw3rChXAr53sEan9vXojwYUZ9ZpHjpdVQ2bGfJpivcYbg86JtLQsQL3vosQMmB8Cqo92gA6YP3kdRrBOpR7xFVBi5+ATNPHmGpkWLU0HIOGa4QDA8TN2K89Rw7vUCjmTI1XeX3b/suqVO8TQlCQ7lUZKhSZmyowNjIAFsmRnnX61/E+EiFepxwYraFq5UoJzFX7ijxqgvKXP+8Ii/eUQICfvbUIq2BEgVV/ulQC5d6fOpxLmZpdB3FCy5m6dGHVgRD4fKi7b/EQ0CItwkq4H0GgvM+C1sKQnrwSVr7H6dy2WW4+QXCdRs49KUvMnfzu6mEEJuABGB4BEoDNBpNilHA3f/zd5ivNogTy71//X7mqw2qS02m5+tMz9eZmqlRrTU5PVtn8uQczTjT9em5JuVA+fDbdvHGKzZz4ZYyA5UCIPzkqTp/vneB151f5sLNJXyc8pOTCYaQNLaoV+K0QmXzLnj04X5HKMskQICfx4PUCkW8S7CSRYHqwCN4MRBEJAsp1ft+ROmFv4ys28ChL93O7C3vY7QUkQpYLyQhyPgYsRoC75mcrvLZ27/LW197BZVSgYVak3Vjg2zdOMZ5uzZSLIQUwoBao4VNHWKEhVpMah1ztYSycdx44SAv2lEBhIPHa3zy3kUemPfc9spxXr6rhHfKwZmEx2YsxcjgElCvEHtcWF5ZeljNCO5PRpmMKuxwtQ4A3itehXjB0cIRA/4bdxDd/NtM/pdPM/9Hn2AUmE2zBDcBpoGaFpia95R8zOHJGW7/2r3ccPUl3HPwEH/yhTsZGhuhEAoDpYjhSomxkTLve+tL2bpxjMQ6wiAgNAWqiw3u3z/Hr3zqYd7ysu1s3jTCFx5psWPTAN/91Y1sGw6YraWsGy7wwImEWk2pDCspCt6jqcXVamfXF1jyJX7BGOfIFInLuO9UaNUV87rrGHv55Tjn8eOjcPoRBofrbPzTD2fOxWdBkRNhwjnYuZuhdYtMn3EMDg7xtc+9n+HKAFdctpvbP/Nu5qsN5qt1Zqt1pueXWFxqYZ2SWId1niR1FCLDmfkWIgFLQYEvPtCAAdi4aYB7fnMjURgwXbOEgYB1/PBgHaziU4fTPONLEszJw2fZGJESP3abeb0+TmpBjGGx6hj56HvY9Z9fjSw+lUUc3kL9Tra8d1MWAubpJZ2AUyCZgdbX2LNzE4fXXcyPfl6iWosZGy0zPFhiYnyQMDCYwFAIA0SEaq3JUj1GjOCdJy5FnDyzQOBSQvEwYJCKUJ1pcMsXD3Hrb+ymHAU0YseCs9x/pA4a4WKLiqBBiMxNER5+bNVKSbiiJh4E/NhvpRkV8K2UpOlpbhpnz3suQ458H9u0mHbGKAKzx7NyFop435Ph5SAYA3OT7B6fpPzCa/nW/YNMzdSplCPCMMzKYgomyNLidrlMVLDOs9SEfU+cxs40sEN1WAqgFEMU8ZVjlmPTLb54y3mcs2WIvQeqHJh2BOUImzhQh44MUX70O0QLJ2Bs64p26QoJEBPwqKznYDTOhJuikUJtsIzYadR6gqiAeg/qMo4bk+cQvpt1aU9NXz0QYqdPsmXoW7zjJVfzs2NbqTZTwiCvMhmD0K0fZsmS4tVQLNa57PwChTdtJRguoAXBh4oEnoW0yLf31rn+U4/ypVt28419S9iWJ4zSvNAWUHJ1hu75KoGs3gQLe1pq2YkgIAnK3FU6l9+UKeoC82dqtKoJpUHFxUlOVF50aDckvc81ICO6XbRsFz9AsPMLDNXv5OUTGyGqZEXSdqNG8kqR5oFHuzSnnhveEGb/cyJPWCRLOUsD3HPNHl556xDXfuYgVAaQSiWLYazChg2s++GfUj7xBEQjK3PBbi7QbUu7qIhIwJeCF/Hm4oMUGi0WlxrUphuMDglqY0y7yKCaSUNb/zWr1rav+VwSNC92IAbb8mjtCdS18EEFgnIW17sm2AYmKoMpZgTmPst3xbPTMBUJUDzX7Jrkt170Um67dyvRaICLE5wEsH6CTY98hQ13/RUaDWHUrdKDUML+IrKiQQkR4YDZxscmXs+H4m8SNGJqJ2fh3EFILRpI5l40czM+J7jzFO0CkhVJ8xq+eNQu4IYuorTzFQSbLwEZzxZjT5Mcf4j02J2EreNIYQj1LqvLAphuv6GtJlYDfHWBifAUUh/HNUNcaZRoSNj608+x/gd/gZhytz22Sql8pWIEBVQCjHi+vu5aLr3wDPZ/38WpU4s83wzjrUO8InkY3Etop//S8QrtXALwFqcWs+cWKrvfxEJDue/uxzn85M8B4eLnn8fVl99EZdeN1PZ9nuDYN5Cw0tfdz2p7XVPuPZg0YvJMgJcCw0XHhvp9lP/564xMPoKGQz0dIV1l4mQVADQIwQSYQJA4YGnXBcgLfsSBhUWuTy3eJlnZ0PkMhLbo++7z2yWvtiSoemzaJLz0o5R33cBffu0uvviXXyaKT7NurISo8q0vW6LRnXzwd97HK675baoawaEvE5ZH0FwdlgOgXsEVCE4+wKWT/4u3D59mev88d09aCsUR1LkO+b6v8boMgF5DKEEEQQiBQdMCR91OXv+8EU4v1tDEg03BBHhnMxa0uZzHAILJJSBfIAbXnMOd8w5Gdt3AZ279Ond89Xbe96tXc9V1tzBz8jDTJw/TmJ/jif1P8onf+z1qH/0IN914C2dOPYpb+BkSDWJQOp24vHmjeOIYRqfu43qd5CXbd/L5h4YYkJiCt93esvbwfdl4UbhiPCEMIShkKWnB8Fh1He/eupETRxZIEo+QRVmZYcvaWe2qbmYAbW4b8m6etzTcCJsvfic/vP8xvv212/n0f3orL7jm1UxP7iNy80yMFmiGZYaiLUwMTvIXt/05l73wQjZd9E5mvnM/pUqCMW0JoOMujYFmMyFpKeeeM0o0vJ76mXlG8rY5mnWufK8aLPuY/okqEBMiYYRGJShHHF4axQ5toeSbNBopah02TXHW4VOPTx0+tZ3/XeqxqcdaS5p66tUF3PAlSGmcr//tN7nx6i1c8KKrOLL376hN3k8hPc2An2U4qDJSjjln2zDPHzrGHd/8HuWtl9IMtpA26rhUcanDtd+ROLxzLNUStFFn+6aQ2Tmw9YTBUBlQR1k8RbJPtMaolOn3DIqaEEyImhBTDKkmg5wwOxkIYhYXWoj6jODUkqYWm6S4JMWnKdZaXOrwicfGDpc4Gksxwci5zNQcS1MH2b25wOSD38QtHKGodcJknjCdp6h1KiamHDrO3yRMHd5Hw0Uk0RaatTo2VdLEYxNLmqSkqUNUqS0m+Dhl/XiRU0djQixl9RTR7KNKASXq1OO1O2LTbwS12/IWA8ZgQoNPA/a3tnNNxVBbaLJxneLSvIPrfMfii/eoStY5yivFqlCvJkSuhEs8lTCFxgKt05bBsuCtIxCXVWKdxVhHUTzDRU+RhMQqjQa4xRZBKc2ixbxfKaJQNFRrMaEmlAaKTD3VYgglwufGTUgFUl1tVE57AMjb2UpWWhUjqBg0K4nyRHMHLyuWqM7V0fFSlq+r4vNauJI3RbXdptNMJZzQrFtk+iQ7BiMqQyO41jSSlnBYgkC7IbVqLkmKswnrd2xBnDJz8hTjKZRbaccOSN6f9M6wMNNksKiYQpnqiRoVhDCfDVJZPnqlvSOHoNpVgb7JjM4QAmAc++cGSaMKcb2Rpbtxgk1TbOpIrSNNHM5mYm/jlDS2pLEnjT3WB0w++gAlo1z4y1cxM12FuI5tNkmbTdJWTNqMietNktji05S5Glxy+dUsnDnO1JP7SdKIVtMTtzxpkn2SRkqaeGrVmInRkNq8pz6XMBBAKRf7ECXIu4pGe8x/jzSYbhicf/vMwqt3uZtrcXShQKO0FVuvYa3HOU+aatcgpY6kZUlTly2u5UlipdWyqBQ589gDPPnIXq5/zY00yuexcPoUacvRajhaTUurZYkTiBPD1IkzbH7hG7jgkku5+29vp7Ewg/URrUZK2nLELUfScqSpwznPwnyLSiVg7rjPmjVm2dyQal+bvJf7fUawG145xDtwWdBjNKVRF06kExgX00qUNM6scRI7ktiRxg6beNIkA8DZ7DiOLc4LIQl3/o8/RIKQ1/77TzJfvIDpqVPUFqrUazGNRspitc7pqRmif/MGXvLm/8Cpo8c5+vAPKBIT15doxp5WbImbjiR/T9xy1KpNRkaKnDjmsIDFYBFcPmvilOzTGwD0Br5hcd0nekvFbuOLu51D7wnw+KbyvOE5Li7upzI2gms0sVZxDpz1mYtqH1vNALCeOM5AsFrk5IHH2X/wKBdddxN7rrqRNBoljVMSF5DIEMWtF7Hr+n/Hede/i0cPnCJ2hpe84gbuO6ysHynD/GEcRSRLP3DWEQSG/YerbByJePgRqC9mgxSerDOVCqQiOTDC/kJx2aCxrvQCpHGWiZksVVUDxDGPzY3jK0KzkSCJkiQu0y6fGcO2EfTO433W508TxaaCOsf69eMcuOur3HbkSV76rg9x8ZVvY9fVv0baWsoENBpgZmae2//kMzz0k73ccPPv8l//6S5+vC/mV67+t9w0WqA8dTfJ4DihOAqRsrgUos6CL3FyJmuFu57UzmMy4gUcsoL41ZOhpIGaEMmVyatiXMoDh2DfyHYuCussicfmyZC6rBZIHv3hAa+IV4J80jUwhnLo2b55A8cn9/IPH3oLP9xzOeO7X8Dgus0EeE4+uZ/JffezNPUkwwXP39wq3PvQUaLBkH/89hkaL38Zb9tUoDD5zwwNDxMBjVrMtvUhDx0JOdFKGAkNYT5aZ7JeP14y7jtdfQhESkPn9ylFa8db8lggR8tZxDXwcZPBdIqbLzvJDRcKmiSkacZ99XkFx2fBpfeZSljrcV5IEkej5VlsOZoxtGLL3Nwi9diS4adExjA0OEBpoETSXGIq3M2+5hZmjx8gGhwlGtzIlVdcwes2/IL08PcZqAziXMrDx4W7H3YMe6UCREAgOfidMFjwwH0DAyunAlcAsPk12VSYuqzw6RLUthC7iLaWYKkBUYMosHm21Vv66vW4+Vgriua+vp3HS/tY8kmztvp5h3qXuWF1rN95MS1nmJ86Tjg4TFga58qrX8bi5E/5xd57iaSIemHcGCpACaUIhKKdmbOO1Ivw4ED56YxgPrhQ2pZFZj4BF6M+yY69RcQRFBTE4LzBa4DH4AnwEmbfBHgNM0kgu64EqOT3quBVaGuO97lR65EgEDwBtfmjDI+MEVU20Jg/BSinTk2xadu51E4cxnioBIYQIehkyoKKZD2N3Bg6ERLnmC5GZ1EWt82uWVRF1ILaPA8N8VJAQgMmys63Oa+5sOX1wO7cuXbOZ5UTh9ItoxnIrqlmg6Y947FWBpk+eoD1W89jdGIXCzPHECOceOoJxHlCIxhtl2EyMbeSEW3ak2KS9TSLw5VVs6FwxWidbeQjr3RC1K54C0iAJ6vkokE3lJU2gdlxZ7ZXfWfWVNCsAtwuo0vWWDVi8tJ6xvt84wuhKBqUmT1xgPEtexib2AY2pX7iMDiIggCTD246yKZb8uKGAYJcs6wohSiEZMVkq0i+aUrPcsNU/5Di8gHo3h0kq2yUkqfbLrNiv5SusYFKO5lr//W+jVOc5cYpCc96B1d74lJ65q515QRqd6uSdvcAtUcXpZeYp9k0tdaOsTUIX1HsUj2rHWO9NkCe+W7tgpBzu28Tw2pA9A2G9wJyNovTZTisRfiz5nqfWJ6FBKwCAj07FKS7iWUFEO0dX0+jVWsLwRrErEr409x/lhJwllLA8n0a7Xp1jxD2ALGC2LYUne07WMFZXQOQZ0m4rOUG5eyfslwaWCYRq4DxTFKgqxOiz2gfnhvxa6nAswRhDeXvk4pVHq1rbZt7GoJWBVOfjQ7L2W6clGf3ZF35juWLFVmDs0/3WD07FXmOxD+TEZTn9iZd/Z36nBb9f0v0M5rd8Cx/qP86i5b/VwSf9QvD5/Ag/f/ExX81onv//g/RiXzRP/2HpgAAAABJRU5ErkJggg==">
 <meta name="theme-color" content="#070b22">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -469,6 +645,8 @@ PAGE = r"""<!doctype html>
     box-shadow:0 6px 18px rgba(242,169,30,.28), inset 0 1px 0 rgba(255,255,255,.4);
   }
   .segmented.small .seg{font-size:13.5px;padding:8px 6px}
+  #links-input{min-height:122px;resize:vertical;direction:ltr;text-align:left;line-height:1.85;font-size:13.5px;font-family:Consolas,"Courier New",monospace;padding:11px 12px}
+  @media (max-width:400px){ .segmented .seg{font-size:14px;padding:10px 4px} }
   button.create{
     width:100%;margin-top:22px;border:0;border-radius:13px;padding:14px;cursor:pointer;
     font-family:"Cairo",sans-serif;font-size:18px;font-weight:800;color:#1d1403;
@@ -483,7 +661,7 @@ PAGE = r"""<!doctype html>
   .spinner{width:18px;height:18px;border:2.5px solid rgba(29,20,3,.25);border-top-color:#1d1403;border-radius:50%;animation:spin .7s linear infinite;display:none}
   button.create.loading .spinner{display:block}
   @keyframes spin{to{transform:rotate(360deg)}}
-  .status{margin-top:14px;border-radius:12px;padding:11px 14px;font-size:14px;line-height:1.85;display:none;overflow-wrap:anywhere}
+  .status{margin-top:14px;border-radius:12px;padding:11px 14px;font-size:14px;line-height:1.85;display:none;overflow-wrap:anywhere;white-space:pre-line}
   .status.show{display:block}
   .status.info{background:rgba(56,168,245,.10);color:#a6d6ff;border:1px solid rgba(56,168,245,.30)}
   .status.ok{background:rgba(61,220,151,.10);color:#8ff0c4;border:1px solid rgba(61,220,151,.30)}
@@ -556,7 +734,7 @@ PAGE = r"""<!doctype html>
         <h1>فهرسة</h1>
         <span class="brand-en" dir="ltr">Link Indexing</span>
       </div>
-      <p class="subtitle">حوِّل قائمة تشغيل يوتيوب أو سلسلة منشورات تيليجرام إلى قائمة مرقّمة، رابط كل درس فيها داخل عنوانه، ثم انسخها والصقها في تيليجرام.</p>
+      <p class="subtitle">حوِّل قائمة تشغيل يوتيوب أو منشورات تيليجرام — متتالية أو مختارة — إلى قائمة مرقّمة، رابط كل درس فيها داخل عنوانه، ثم انسخها والصقها في تيليجرام.</p>
     </div>
   </header>
 
@@ -568,6 +746,7 @@ PAGE = r"""<!doctype html>
       <div class="segmented" id="mode-seg" role="group" aria-label="اختر مصدر القائمة">
         <button type="button" class="seg active" data-mode="youtube" aria-pressed="true">يوتيوب</button>
         <button type="button" class="seg" data-mode="telegram" aria-pressed="false">تيليجرام</button>
+        <button type="button" class="seg" data-mode="links" aria-pressed="false">روابط مختارة</button>
       </div>
 
       <div id="yt-box">
@@ -589,6 +768,12 @@ PAGE = r"""<!doctype html>
         <p class="hint">سيتم جلب المنشورات بينهما بالترتيب، ويُؤخذ النص الأول من كل منشور عنوانًا له، مع تجاهل الهاشتاجات والروابط الواردة بعده.</p>
       </div>
 
+      <div id="links-box" hidden>
+        <label class="fld" for="links-input">الصق الروابط هنا — رابط واحد في كل سطر</label>
+        <textarea id="links-input" dir="ltr" autocomplete="off" spellcheck="false" placeholder="https://t.me/ChannelName/11175&#10;https://www.youtube.com/watch?v=...&#10;https://t.me/ChannelName/11204"></textarea>
+        <p class="hint">مناسبة عندما لا تكون الدروس متتالية: الصق رابط منشور من هنا ورابط من هنا (منشورات تيليجرام العامة أو فيديوهات يوتيوب). تظهر النتيجة بنفس ترتيب إدخالك، وتُحذف الروابط المكررة تلقائيًا.</p>
+      </div>
+
       <button id="go" class="create" type="button">
         <span class="spinner" aria-hidden="true"></span>
         <span id="go-text">إنشاء القائمة</span>
@@ -606,7 +791,7 @@ PAGE = r"""<!doctype html>
         <div class="empty-title">كيف تُنشئ القائمة؟</div>
         <div class="steps">
           <div class="step"><span class="step-num">1</span><span>اختر المصدر: يوتيوب أو تيليجرام</span></div>
-          <div class="step"><span class="step-num">2</span><span>الصق رابط قائمة التشغيل أو رابطي أول وآخر منشور</span></div>
+          <div class="step"><span class="step-num">2</span><span>الصق الرابط أو الروابط: قائمة تشغيل، أو أول وآخر منشور، أو روابط مختارة</span></div>
           <div class="step"><span class="step-num">3</span><span>اضغط «إنشاء القائمة» ثم انسخ النتيجة</span></div>
         </div>
       </div>
@@ -706,6 +891,7 @@ function syncMode(){
   });
   $('yt-box').hidden = mode !== 'youtube';
   $('tg-box').hidden = mode !== 'telegram';
+  $('links-box').hidden = mode !== 'links';
 }
 
 document.querySelectorAll('#mode-seg .seg').forEach(b => {
@@ -724,8 +910,10 @@ document.querySelectorAll('#yt-lang-seg .seg').forEach(b => {
   });
 });
 
-['yt-url','tg-first','tg-last'].forEach(id => {
+['yt-url','tg-first','tg-last','links-input'].forEach(id => {
   $(id).addEventListener('input', () => { if (lastEntries.length) resetResult('تم تعديل المدخلات؛ أعد إنشاء القائمة لتحديث النتيجة.'); });
+});
+['yt-url','tg-first','tg-last'].forEach(id => {
   $(id).addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('go').click(); } });
 });
 syncMode();
@@ -737,8 +925,10 @@ async function pollProgress(){
     const r = await fetch('/api/progress');
     const p = await r.json();
     if (!p.active) return;
-    if (p.stage === 'telegram' && p.total > 0) {
+    if (p.total > 0 && p.stage === 'telegram') {
       setStatus('info', 'جارٍ جلب المنشورات من تيليجرام: ' + p.done + ' من ' + p.total + '...');
+    } else if (p.total > 0 && p.stage === 'links') {
+      setStatus('info', 'جارٍ جلب عناوين الروابط: ' + p.done + ' من ' + p.total + '...');
     }
   } catch (e) {}
 }
@@ -749,10 +939,13 @@ $('go').addEventListener('click', async () => {
     body.url = $('yt-url').value.trim();
     body.yt_lang = ytLang;
     if (!body.url) { setStatus('error', 'يرجى إدخال رابط قائمة التشغيل على يوتيوب أولًا.'); $('yt-url').focus(); return; }
-  } else {
+  } else if (mode === 'telegram') {
     body.first = $('tg-first').value.trim();
     body.last = $('tg-last').value.trim();
     if (!body.first || !body.last) { setStatus('error', 'يرجى إدخال رابطي أول منشور وآخر منشور في السلسلة.'); return; }
+  } else {
+    body.links = $('links-input').value.trim();
+    if (!body.links) { setStatus('error', 'يرجى لصق رابط واحد على الأقل (رابط في كل سطر).'); $('links-input').focus(); return; }
   }
 
   const btn = $('go');
@@ -893,6 +1086,12 @@ class Handler(BaseHTTPRequestHandler):
                 empty_msg = (
                     "لم يتم العثور على منشورات ذات نص في هذا النطاق. تأكد من صحة الرابطين "
                     "وأن القناة عامة وتحتوي على منشورات مكتوبة."
+                )
+            elif data.get("mode") == "links":
+                entries, skipped = fetch_links(data.get("links", ""))
+                empty_msg = (
+                    "لم يتم العثور على عناوين للروابط المدخلة. تأكد من أن المنشورات عامة "
+                    "وتحتوي على نص، وأن الفيديوهات متاحة."
                 )
             else:
                 url = (data.get("url") or "").strip()
