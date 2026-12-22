@@ -69,8 +69,8 @@ jobs:
         run: |
           set -e
           PLIST="dist/Fahrasa.app/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.2.1" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1.2.1" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.2.1" "$PLIST" || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 1.2.1" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1.2.1" "$PLIST" || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 1.2.1" "$PLIST"
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName فهرسة" "$PLIST" || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string فهرسة" "$PLIST"
           codesign --force --deep --sign - dist/Fahrasa.app
           codesign --verify --deep --strict dist/Fahrasa.app
